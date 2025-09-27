@@ -1,0 +1,1246 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgriSmart | Your Farming Companion</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+      html {
+        scroll-behavior: smooth;
+      }
+      body {
+        font-family: 'Poppins', sans-serif;
+      }
+      /* Added for camera flash animation */
+      @keyframes flash {
+        0% { opacity: 0.8; }
+        100% { opacity: 0; }
+      }
+      .animate-flash {
+        animation: flash 0.3s ease-out;
+      }
+    </style>
+  <script type="importmap">
+{
+  "imports": {
+    "react": "https://aistudiocdn.com/react@^19.1.1",
+    "react-dom/client": "https://aistudiocdn.com/react-dom@^19.1.1/client",
+    "@google/genai": "https://aistudiocdn.com/@google/genai@^1.21.0"
+  }
+}
+</script>
+<link rel="stylesheet" href="/index.css">
+</head>
+  <body class="bg-gray-50 text-gray-800">
+    <div id="root"></div>
+    <script type="module">
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import ReactDOM from 'react-dom/client';
+import { GoogleGenAI, Type, Chat } from "@google/genai";
+
+// === START of compiled services/geminiService.js ===
+
+if (!process.env.API_KEY) {
+    throw new Error("API_KEY environment variable is not set.");
+}
+
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+
+const fileToGenerativePart = (base64Data, mimeType) => {
+  return {
+    inlineData: {
+      data: base64Data,
+      mimeType,
+    },
+  };
+};
+
+const getWeatherAndAdvice = async (location, language) => {
+    const prompt = `Generate a plausible 7-day weather forecast for ${location}. Based on this forecast, provide specific, actionable farming advice for each day. The advice should be relevant to common agricultural practices in that region. Respond entirely in the ${language} language. Return a JSON array of 7 objects. Each object must have keys: "day", "highTemp" (in Celsius), "lowTemp" (in Celsius), "conditions", and "advice".`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: prompt,
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                    type: Type.OBJECT,
+                    properties: {
+                        day: { type: Type.STRING },
+                        highTemp: { type: Type.NUMBER },
+                        lowTemp: { type: Type.NUMBER },
+                        conditions: { type: Type.STRING },
+                        advice: { type: Type.STRING }
+                    },
+                    required: ['day', 'highTemp', 'lowTemp', 'conditions', 'advice']
+                }
+            }
+        }
+    });
+    
+    try {
+        const jsonText = response.text.trim();
+        return JSON.parse(jsonText);
+    } catch (e) {
+        console.error("Failed to parse Gemini JSON for weather:", e);
+        throw new Error("Could not get weather and advice. Please try again.");
+    }
+};
+
+let chat = null;
+const getChatbotResponse = async (message, language) => {
+    if (!chat) {
+        chat = ai.chats.create({
+            model: 'gemini-2.5-flash'
+        });
+    }
+
+    const prompt = `You are a helpful farming assistant. The user is asking a question. Respond to the following user message in ${language}. User message: "${message}"`;
+
+    const response = await chat.sendMessage({ message: prompt });
+    return response.text;
+};
+
+const identifyCropOrSoil = async (base64Image, mimeType, language) => {
+    const imagePart = fileToGenerativePart(base64Image, mimeType);
+    const prompt = `Analyze the image. Identify if it's a plant/seed or a soil sample.
+- If it's a plant/seed, provide its common name, scientific name, a brief description, ideal growing conditions, and common pests and diseases associated with it. The result 'type' should be 'plant'.
+- If it's a soil sample, identify the soil type (e.g., Loam, Clay, Sand), its likely composition, an estimated pH level if possible, potential nutrient levels (e.g., Nitrogen, Phosphorus, Potassium) if possible, crops suitable for it, and management tips. The result 'type' should be 'soil'.
+If you cannot identify it, state that clearly in the description or soil type.
+Respond entirely in the ${language} language.
+Return a single JSON object.`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: { parts: [imagePart, { text: prompt }] },
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    type: { type: Type.STRING, enum: ['plant', 'soil'] },
+                    plant: {
+                        type: Type.OBJECT,
+                        properties: {
+                            commonName: { type: Type.STRING },
+                            scientificName: { type: Type.STRING },
+                            description: { type: Type.STRING },
+                            growingConditions: { type: Type.STRING },
+                            commonPestsAndDiseases: { type: Type.STRING },
+                        },
+                    },
+                    soil: {
+                        type: Type.OBJECT,
+                        properties: {
+                            soilType: { type: Type.STRING },
+                            composition: { type: Type.STRING },
+                            suitableCrops: { type: Type.STRING },
+                            managementTips: { type: Type.STRING },
+                            phLevel: { type: Type.STRING },
+                            nutrientLevels: { type: Type.STRING },
+                        },
+                    }
+                },
+                required: ['type']
+            }
+        }
+    });
+
+    try {
+        const jsonText = response.text.trim();
+        return JSON.parse(jsonText);
+    } catch (e) {
+        console.error("Failed to parse Gemini JSON for identification:", e);
+        throw new Error("Could not identify the content of the image. Please try a clearer image.");
+    }
+};
+
+const translateJob = async (job, targetLanguage) => {
+    const prompt = `Translate the following job details from ${job.originalLanguage} to ${targetLanguage}.
+    Title: "${job.title}"
+    Location: "${job.location}"
+    Description: "${job.description}"
+    Return a single JSON object with keys "title", "location", and "description" containing the translated text. Do not add any extra commentary or explanations.`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: prompt,
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    title: { type: Type.STRING },
+                    location: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                },
+                required: ['title', 'location', 'description']
+            }
+        }
+    });
+    
+    try {
+        const jsonText = response.text.trim();
+        return JSON.parse(jsonText);
+    } catch (e) {
+        console.error("Failed to parse Gemini JSON for translation:", e);
+        return { title: job.title, location: job.location, description: job.description };
+    }
+};
+
+// === START of compiled components/icons.js ===
+
+const UploadIcon = ({ className }) => (
+  React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+    React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" })
+  )
+);
+
+const CameraIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" }),
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M15 13a3 3 0 11-6 0 3 3 0 016 0z" })
+    )
+);
+
+const SparklesIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: "2" },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.293 2.293a1 1 0 010 1.414L10 16l-4 4 4-4 3.293-3.293a1 1 0 011.414 0L20 18M5 11l-2 2 2 2" })
+    )
+);
+
+const SunIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" })
+    )
+);
+
+const CloudIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 10-9.78 2.096A4.001 4.001 0 003 15z" })
+    )
+);
+
+const RainIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 10-9.78 2.096A4.001 4.001 0 003 15zm0 0v1m0-1v-1m4 4v1m0-1v-1m4 4v1m0-1v-1m4 4v1m0-1v-1" })
+    )
+);
+
+const XCircleIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" })
+    )
+);
+
+const SendIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M12 19l9 2-9-18-9 18 9-2zm0 0v-8" })
+    )
+);
+
+const BriefcaseIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M21 13.255A23.931 23.931 0 0112 15c-3.183 0-6.22-.62-9-1.745M16 6V4a2 2 0 00-2-2h-4a2 2 0 00-2 2v2m4 6h.01M5 20h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" })
+    )
+);
+
+const PlusCircleIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M12 9v3m0 0v3m0-3h3m-3 0H9m12 0a9 9 0 11-18 0 9 9 0 0118 0z" })
+    )
+);
+
+const LocationMarkerIcon = ({ className }) => (
+    React.createElement('svg', { xmlns: "http://www.w3.org/2000/svg", className, fill: "none", viewBox: "0 0 24 24", stroke: "currentColor", strokeWidth: 2 },
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" }),
+        React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", d: "M15 11a3 3 0 11-6 0 3 3 0 016 0z" })
+    )
+);
+
+// === START of compiled components/Header.js ===
+const languages = [
+    'English', 'Hindi', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Bengali', 'Marathi', 'Gujarati', 'Punjabi', 'Spanish', 'French', 'German', 'Mandarin'
+];
+
+const Header = ({ refs, scrollToRef, language, setLanguage }) => {
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+
+  const navLinks = [
+    { name: 'Weather', ref: refs.weather },
+    { name: 'Chatbot', ref: refs.chatbot },
+    { name: 'Plant ID', ref: refs.plantIdentifier },
+    { name: 'Jobs', ref: refs.jobBoard },
+  ];
+
+  return (
+    React.createElement('header', { className: "bg-white/80 backdrop-blur-md shadow-md sticky top-0 z-50" },
+      React.createElement('div', { className: "container mx-auto px-6 py-3" },
+        React.createElement('div', { className: "flex items-center justify-between" },
+          React.createElement('div', { className: "text-2xl font-bold text-green-700 cursor-pointer", onClick: () => window.scrollTo({ top: 0, behavior: 'smooth' }) }, "AgriSmart"),
+          React.createElement('div', { className: "hidden md:flex items-center space-x-6" },
+            ...navLinks.map((link) =>
+              React.createElement('button', { key: link.name, onClick: () => scrollToRef(link.ref), className: "text-gray-600 hover:text-green-600 font-medium transition-colors" }, link.name)
+            ),
+             React.createElement('select', { 
+                value: language, 
+                onChange: e => setLanguage(e.target.value),
+                className: "bg-white text-gray-900 border border-gray-300 rounded-md px-2 py-1 text-sm focus:ring-2 focus:ring-green-500 focus:border-transparent",
+                'aria-label': "Select language"
+             },
+                languages.map(lang => React.createElement('option', { key: lang, value: lang }, lang))
+             )
+          ),
+          React.createElement('div', { className: "md:hidden" },
+            React.createElement('button', { onClick: () => setIsMenuOpen(!isMenuOpen), 'aria-label': "Open menu" },
+              React.createElement('svg', { className: "w-6 h-6 text-gray-600", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24", xmlns: "http://www.w3.org/2000/svg" },
+                React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "2", d: "M4 6h16M4 12h16m-7 6h7" })
+              )
+            )
+          )
+        ),
+        isMenuOpen && React.createElement('div', { className: "md:hidden mt-4" },
+          React.createElement('nav', { className: "flex flex-col space-y-2" },
+            ...navLinks.map((link) =>
+              React.createElement('button', {
+                key: link.name,
+                onClick: () => {
+                  scrollToRef(link.ref);
+                  setIsMenuOpen(false);
+                },
+                className: "text-gray-600 hover:text-green-600 text-left py-2"
+              }, link.name)
+            ),
+            React.createElement('div', { className: "pt-2" },
+              React.createElement('label', { htmlFor: "lang-select-mobile", className: "block text-sm font-medium text-gray-700 mb-1" }, "Language:"),
+              React.createElement('select', { 
+                 id: "lang-select-mobile",
+                 value: language, 
+                 onChange: e => {
+                     setLanguage(e.target.value);
+                     setIsMenuOpen(false);
+                 },
+                 className: "w-full bg-white text-gray-900 border border-gray-300 rounded-md px-3 py-2 text-base focus:ring-2 focus:ring-green-500 focus:border-transparent"
+              },
+                 languages.map(lang => React.createElement('option', { key: lang, value: lang }, lang))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+};
+
+// === START of compiled components/Hero.js ===
+const Hero = ({ scrollToRef }) => {
+  return (
+    React.createElement('section', { 
+      className: "relative h-screen bg-cover bg-center flex items-center justify-center text-white", 
+      style: { backgroundImage: "url('https://images.unsplash.com/photo-1499529112087-3cb3b73cec95?q=80&w=1974&auto=format&fit=crop')" }
+    },
+      React.createElement('div', { className: "absolute inset-0 bg-black/60" }),
+      React.createElement('div', { className: "relative z-10 text-center px-4" },
+        React.createElement('h1', { className: "text-4xl md:text-6xl font-extrabold mb-4 drop-shadow-lg" }, "Your AI Farming Companion"),
+        React.createElement('p', { className: "text-lg md:text-2xl mb-8 font-light drop-shadow-md" }, "Smarter decisions, bigger yields. Powered by AI."),
+        React.createElement('button', { 
+          onClick: scrollToRef,
+          className: "bg-green-600 text-white font-bold py-3 px-8 rounded-full text-lg hover:bg-green-700 transition-all duration-300 transform hover:scale-105"
+        }, "Explore Features")
+      )
+    )
+  );
+};
+
+// === START of compiled components/GovSchemes.js ===
+const WeatherIcon = ({ conditions }) => {
+    const cond = conditions.toLowerCase();
+    if (cond.includes('rain') || cond.includes('shower')) return React.createElement(RainIcon, { className: "w-10 h-10 text-blue-500" });
+    if (cond.includes('cloud')) return React.createElement(CloudIcon, { className: "w-10 h-10 text-gray-500" });
+    if (cond.includes('sun') || cond.includes('clear')) return React.createElement(SunIcon, { className: "w-10 h-10 text-yellow-500" });
+    return React.createElement(CloudIcon, { className: "w-10 h-10 text-gray-500" });
+};
+
+const getNext7Days = () => {
+    const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const next7Days = [];
+    for (let i = 0; i < 7; i++) {
+        const date = new Date();
+        date.setDate(date.getDate() + i);
+        next7Days.push(days[date.getDay()]);
+    }
+    return next7Days;
+};
+
+const Weather = ({ language }) => {
+  const [forecast, setForecast] = useState([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [searchedLocation, setSearchedLocation] = useState('');
+
+  const dayNames = getNext7Days();
+
+  const handleGetLocationForecast = () => {
+    if (!navigator.geolocation) {
+      setError("Geolocation is not supported by your browser.");
+      return;
+    }
+
+    setIsLoading(true);
+    setError('');
+    setForecast([]);
+    
+    navigator.geolocation.getCurrentPosition(
+      async (position) => {
+        const { latitude, longitude } = position.coords;
+        const locationString = `latitude ${latitude.toFixed(2)}, longitude ${longitude.toFixed(2)}`;
+        setSearchedLocation("Your Current Location");
+        try {
+          const result = await getWeatherAndAdvice(locationString, language);
+          setForecast(result);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'An unknown error occurred.');
+        } finally {
+          setIsLoading(false);
+        }
+      },
+      (geoError) => {
+        let errorMessage = "Could not get your location. ";
+        switch(geoError.code) {
+            case geoError.PERMISSION_DENIED:
+                errorMessage += "Please allow location access in your browser settings.";
+                break;
+            case geoError.POSITION_UNAVAILABLE:
+                errorMessage += "Location information is unavailable.";
+                break;
+            case geoError.TIMEOUT:
+                errorMessage += "The request to get user location timed out.";
+                break;
+            default:
+                errorMessage += "An unknown error occurred.";
+                break;
+        }
+        setError(errorMessage);
+        setIsLoading(false);
+      }
+    );
+  };
+
+  return (
+    React.createElement('section', { className: "py-20 bg-white" },
+      React.createElement('div', { className: "container mx-auto px-6" },
+        React.createElement('div', { className: "text-center mb-12" },
+          React.createElement('h2', { className: "text-3xl font-bold text-gray-800" }, "Weather & Farming Advisor"),
+          React.createElement('p', { className: "text-gray-600 mt-2" }, "Get a 7-day forecast and AI-powered advice for your location.")
+        ),
+        React.createElement('div', { className: "max-w-3xl mx-auto" },
+          React.createElement('div', { className: "flex justify-center" },
+            React.createElement('button', {
+              onClick: handleGetLocationForecast,
+              disabled: isLoading,
+              className: "bg-green-600 text-white font-bold py-3 px-6 rounded-lg hover:bg-green-700 disabled:bg-green-300 transition-colors flex items-center justify-center gap-2"
+            },
+              isLoading ? 
+                React.createElement('svg', { className: "animate-spin h-5 w-5 text-white", xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24" },
+                  React.createElement('circle', { className: "opacity-25", cx: "12", cy: "12", r: "10", stroke: "currentColor", strokeWidth: "4" }),
+                  React.createElement('path', { className: "opacity-75", fill: "currentColor", d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" })
+                ) : 
+                React.createElement(React.Fragment, null,
+                  React.createElement(LocationMarkerIcon, { className: "w-5 h-5" }),
+                  React.createElement('span', null, "Get Forecast for My Location")
+                )
+            )
+          )
+        ),
+        React.createElement('div', { className: "mt-12" },
+          error && React.createElement('div', { className: "text-red-500 bg-red-100 p-3 rounded-lg text-center max-w-3xl mx-auto" }, error),
+          forecast.length > 0 && React.createElement('div', null,
+            React.createElement('h3', { className: "text-2xl font-bold text-center mb-6" }, "Forecast for ", React.createElement('span', { className: "text-green-700 capitalize" }, searchedLocation)),
+            React.createElement('div', { className: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6" },
+              forecast.map((day, index) =>
+                React.createElement('div', { key: index, className: "bg-white border border-gray-200 p-6 rounded-lg shadow-sm flex flex-col" },
+                  React.createElement('div', { className: "flex justify-between items-start mb-4" },
+                    React.createElement('div', null,
+                      React.createElement('h4', { className: "text-xl font-bold text-gray-800" }, dayNames[index] || day.day),
+                      React.createElement('p', { className: "text-gray-500" }, day.conditions)
+                    ),
+                    React.createElement(WeatherIcon, { conditions: day.conditions })
+                  ),
+                  React.createElement('div', { className: "text-center mb-4" },
+                    React.createElement('span', { className: "text-4xl font-bold text-gray-800" }, day.highTemp, "°"),
+                    React.createElement('span', { className: "text-2xl text-gray-500 ml-2" }, day.lowTemp, "°C")
+                  ),
+                  React.createElement('div', { className: "mt-auto bg-green-50 p-4 rounded-md" },
+                    React.createElement('h5', { className: "font-semibold text-green-800 mb-1" }, "Advice:"),
+                    React.createElement('p', { className: "text-green-700 text-sm" }, day.advice)
+                  )
+                )
+              )
+            )
+          ),
+          !isLoading && forecast.length === 0 && !error && React.createElement('div', { className: "text-center text-gray-500 p-8 border border-gray-200 rounded-lg bg-gray-50 max-w-3xl mx-auto" },
+            React.createElement('p', null, "Click the button above to get the forecast for your current location.")
+          )
+        )
+      )
+    )
+  );
+};
+
+// === START of compiled components/MarketPlace.js ===
+const Chatbot = ({ language }) => {
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const messagesEndRef = useRef(null);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  useEffect(scrollToBottom, [messages]);
+
+  const handleSend = async () => {
+    if (!input.trim()) return;
+    const userMessage = { role: 'user', text: input };
+    setMessages(prev => [...prev, userMessage]);
+    setInput('');
+    setIsLoading(true);
+
+    try {
+      const botResponseText = await getChatbotResponse(input, language);
+      const botMessage = { role: 'model', text: botResponseText };
+      setMessages(prev => [...prev, botMessage]);
+    } catch (err) {
+      const errorMessage = { role: 'model', text: "Sorry, I'm having trouble connecting. Please try again." };
+      setMessages(prev => [...prev, errorMessage]);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleKeyPress = (e) => {
+    if (e.key === 'Enter' && !isLoading) {
+      handleSend();
+    }
+  };
+
+  return (
+    React.createElement('section', { className: "py-20 bg-green-50/50" },
+      React.createElement('div', { className: "container mx-auto px-6" },
+        React.createElement('div', { className: "text-center mb-12" },
+          React.createElement('h2', { className: "text-3xl font-bold text-gray-800" }, "AI Farming Chatbot"),
+          React.createElement('p', { className: "text-gray-600 mt-2" }, "Ask any farming-related question in your preferred language.")
+        ),
+        React.createElement('div', { className: "max-w-2xl mx-auto bg-white rounded-xl shadow-lg flex flex-col h-[600px]" },
+          React.createElement('div', { className: "p-4 border-b flex justify-between items-center" },
+             React.createElement('h3', { className: "font-semibold text-lg text-gray-700" }, "Chat Assistant")
+          ),
+          React.createElement('div', { className: "flex-grow p-4 overflow-y-auto space-y-4" },
+            messages.map((msg, index) => (
+              React.createElement('div', { key: index, className: `flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}` },
+                React.createElement('div', { className: `max-w-xs md:max-w-md lg:max-w-lg px-4 py-2 rounded-2xl ${msg.role === 'user' ? 'bg-green-600 text-white' : 'bg-gray-200 text-gray-800'}` }, msg.text)
+              )
+            )),
+            isLoading && (
+              React.createElement('div', { className: "flex justify-start" },
+                React.createElement('div', { className: "bg-gray-200 text-gray-800 rounded-2xl px-4 py-2 flex items-center" },
+                    React.createElement('span', { className: "w-2 h-2 bg-gray-500 rounded-full animate-pulse mr-2" }),
+                    React.createElement('span', { className: "w-2 h-2 bg-gray-500 rounded-full animate-pulse mr-2 delay-150" }),
+                    React.createElement('span', { className: "w-2 h-2 bg-gray-500 rounded-full animate-pulse delay-300" })
+                )
+              )
+            ),
+            React.createElement('div', { ref: messagesEndRef })
+          ),
+          React.createElement('div', { className: "p-4 border-t" },
+            React.createElement('div', { className: "flex gap-2" },
+              React.createElement('input', {
+                type: "text",
+                value: input,
+                onChange: (e) => setInput(e.target.value),
+                onKeyPress: handleKeyPress,
+                placeholder: "Ask something...",
+                className: "flex-grow p-3 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500 focus:border-transparent transition",
+                disabled: isLoading
+              }),
+              React.createElement('button', {
+                onClick: handleSend,
+                disabled: isLoading,
+                className: "bg-green-600 text-white font-bold p-3 rounded-lg hover:bg-green-700 disabled:bg-green-300 transition-colors flex items-center justify-center"
+              },
+                React.createElement(SendIcon, { className: "w-6 h-6" })
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+};
+
+// === START of compiled components/CropDoctor.js ===
+const base64Encode = (file) => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.onerror = (error) => reject(error);
+  });
+};
+
+const PlantIdentifier = ({ language }) => {
+  const [imagePreview, setImagePreview] = useState('');
+  const [result, setResult] = useState(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [countdown, setCountdown] = useState(null);
+
+  const fileInputRef = useRef(null);
+  const videoRef = useRef(null);
+  const shutterSoundRef = useRef(null);
+
+  useEffect(() => {
+    const shutterSound = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
+    shutterSoundRef.current = new Audio(shutterSound);
+  }, []);
+
+  const handleFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      setIsCameraOpen(false);
+      setImagePreview(URL.createObjectURL(file));
+      setResult(null);
+      setError('');
+      await handleIdentify(file);
+    }
+  };
+  
+  const handleIdentify = async (file) => {
+    setIsLoading(true);
+    setError('');
+    setResult(null);
+    try {
+      const base64Image = await base64Encode(file);
+      const identification = await identifyCropOrSoil(base64Image, file.type, language);
+      setResult(identification);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'An unknown error occurred.');
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  const handleUploadClick = () => fileInputRef.current?.click();
+
+  const clearImage = () => {
+      setImagePreview('');
+      setResult(null);
+      setError('');
+      if(fileInputRef.current) fileInputRef.current.value = '';
+      if (isCameraOpen) stopCamera();
+      setCountdown(null);
+  }
+  
+  const startCamera = async () => {
+    clearImage();
+    setIsCameraOpen(true);
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        if(videoRef.current) {
+            videoRef.current.srcObject = stream;
+        }
+    } catch (err) {
+        setError("Could not access camera. Please check permissions.");
+        setIsCameraOpen(false);
+    }
+  }
+  
+  const stopCamera = () => {
+      if(videoRef.current && videoRef.current.srcObject){
+          const stream = videoRef.current.srcObject;
+          stream.getTracks().forEach(track => track.stop());
+      }
+      setIsCameraOpen(false);
+  }
+
+  const takePicture = () => {
+    if (!videoRef.current || countdown !== null) return;
+
+    let count = 3;
+    setCountdown(count);
+
+    const intervalId = setInterval(() => {
+        count--;
+        if (count > 0) {
+            setCountdown(count);
+        } else {
+            clearInterval(intervalId);
+            setCountdown(null);
+            
+            const video = videoRef.current;
+            if (!video) return;
+
+            setIsCapturing(true);
+            shutterSoundRef.current?.play();
+
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            const ctx = canvas.getContext('2d');
+            
+            if (ctx) {
+                ctx.filter = 'brightness(1.05)';
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            } else {
+                canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
+            }
+
+            setTimeout(() => setIsCapturing(false), 300);
+
+            canvas.toBlob(async (blob) => {
+                if (blob) {
+                    const file = new File([blob], "capture.jpg", { type: "image/jpeg" });
+                    setImagePreview(URL.createObjectURL(file));
+                    stopCamera();
+                    await handleIdentify(file);
+                }
+            }, 'image/jpeg', 0.95);
+        }
+    }, 1000);
+  };
+
+  return (
+    React.createElement('section', { className: "py-20 bg-green-50/50" },
+      React.createElement('div', { className: "container mx-auto px-6" },
+        React.createElement('div', { className: "text-center mb-12" },
+          React.createElement('h2', { className: "text-3xl font-bold text-gray-800" }, "Crop & Soil Identifier"),
+          React.createElement('p', { className: "text-gray-600 mt-2" }, "Identify plants, seeds, or soil types from an image.")
+        ),
+        React.createElement('div', { className: "max-w-4xl mx-auto bg-white p-8 rounded-xl shadow-lg" },
+          React.createElement('div', { className: "grid md:grid-cols-2 gap-8 items-start" },
+            React.createElement('div', null,
+              React.createElement('input', { type: "file", accept: "image/*", onChange: handleFileChange, ref: fileInputRef, className: "hidden" }),
+              React.createElement('div', { className: "relative group text-center border-2 border-dashed border-gray-300 rounded-lg p-4" },
+                imagePreview && !isCameraOpen && React.createElement('img', { src: imagePreview, alt: "Preview", className: "w-full h-auto max-h-80 object-contain rounded-lg shadow-md" }),
+                isCameraOpen && React.createElement('video', { ref: videoRef, autoPlay: true, playsInline: true, className: "w-full h-auto rounded-lg" }),
+                !imagePreview && !isCameraOpen && React.createElement('div', { className: "text-gray-400 py-16" }, "Image preview will appear here."),
+                isCapturing && React.createElement('div', { className: "absolute inset-0 bg-white animate-flash", style: { pointerEvents: 'none' } }),
+                countdown !== null && countdown > 0 && (
+                    React.createElement('div', { className: "absolute inset-0 flex items-center justify-center bg-black/50 rounded-lg" },
+                        React.createElement('span', { className: "text-white text-8xl font-bold drop-shadow-lg" }, countdown)
+                    )
+                ),
+                (imagePreview || isCameraOpen) && React.createElement('button', { onClick: clearImage, className: "absolute top-2 right-2 bg-black/50 text-white rounded-full p-1 opacity-50 hover:opacity-100 transition-opacity z-10" },
+                    React.createElement(XCircleIcon, { className: "w-6 h-6" })
+                )
+              ),
+              React.createElement('div', { className: "flex gap-4 mt-4" },
+                React.createElement('button', { onClick: handleUploadClick, className: "flex-1 bg-gray-200 text-gray-700 font-bold py-3 px-4 rounded-lg hover:bg-gray-300 transition-colors flex items-center justify-center gap-2" }, React.createElement(UploadIcon, { className: "w-5 h-5" }), " Upload"),
+                isCameraOpen ? (
+                    React.createElement('button', { 
+                        onClick: takePicture, 
+                        disabled: countdown !== null,
+                        className: "flex-1 bg-green-600 text-white font-bold py-3 px-4 rounded-lg hover:bg-green-700 transition-colors flex items-center justify-center gap-2 disabled:bg-green-400 disabled:cursor-not-allowed"
+                    },
+                        React.createElement(CameraIcon, { className: "w-5 h-5" }),
+                        countdown !== null ? `Taking in ${countdown}...` : 'Capture'
+                    )
+                ) : (
+                    React.createElement('button', { onClick: startCamera, className: "flex-1 bg-blue-500 text-white font-bold py-3 px-4 rounded-lg hover:bg-blue-600 transition-colors flex items-center justify-center gap-2" }, React.createElement(CameraIcon, { className: "w-5 h-5" }), " Use Camera")
+                )
+              )
+            ),
+            React.createElement('div', { className: "space-y-6" },
+                error && React.createElement('div', { className: "text-red-500 bg-red-100 p-3 rounded-lg" }, error),
+                isLoading && (
+                    React.createElement('div', { className: "flex items-center justify-center p-8 text-gray-500" },
+                        React.createElement('svg', { className: "animate-spin mr-3 h-6 w-6 text-green-600", xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24" }, React.createElement('circle', { className: "opacity-25", cx: "12", cy: "12", r: "10", stroke: "currentColor", strokeWidth: "4" }), React.createElement('path', { className: "opacity-75", fill: "currentColor", d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" })),
+                        React.createElement('span', null, "Identifying...")
+                    )
+                ),
+                result?.type === 'plant' && result.plant && (
+                    React.createElement('div', { className: "space-y-4" },
+                        React.createElement('div', null,
+                            React.createElement('h3', { className: "text-2xl font-bold text-green-800" }, result.plant.commonName),
+                            React.createElement('p', { className: "text-gray-500 italic" }, result.plant.scientificName)
+                        ),
+                        React.createElement('div', null,
+                            React.createElement('h4', { className: "font-semibold text-gray-700" }, "Description"),
+                            React.createElement('p', { className: "text-gray-600" }, result.plant.description)
+                        ),
+                        React.createElement('div', null,
+                            React.createElement('h4', { className: "font-semibold text-gray-700" }, "Growing Conditions"),
+                            React.createElement('p', { className: "text-gray-600" }, result.plant.growingConditions)
+                        ),
+                        result.plant.commonPestsAndDiseases && (
+                            React.createElement('div', null,
+                                React.createElement('h4', { className: "font-semibold text-gray-700" }, "Common Pests & Diseases"),
+                                React.createElement('p', { className: "text-gray-600" }, result.plant.commonPestsAndDiseases)
+                            )
+                        )
+                    )
+                ),
+                result?.type === 'soil' && result.soil && (
+                    React.createElement('div', { className: "space-y-4" },
+                        React.createElement('div', null,
+                            React.createElement('h3', { className: "text-2xl font-bold text-green-800" }, "Soil Type: ", result.soil.soilType)
+                        ),
+                        React.createElement('div', null,
+                            React.createElement('h4', { className: "font-semibold text-gray-700" }, "Composition"),
+                            React.createElement('p', { className: "text-gray-600" }, result.soil.composition)
+                        ),
+                         result.soil.phLevel && (
+                            React.createElement('div', null,
+                                React.createElement('h4', { className: "font-semibold text-gray-700" }, "Estimated pH Level"),
+                                React.createElement('p', { className: "text-gray-600" }, result.soil.phLevel)
+                            )
+                        ),
+                        result.soil.nutrientLevels && (
+                             React.createElement('div', null,
+                                React.createElement('h4', { className: "font-semibold text-gray-700" }, "Potential Nutrient Levels"),
+                                React.createElement('p', { className: "text-gray-600" }, result.soil.nutrientLevels)
+                            )
+                        ),
+                        React.createElement('div', null,
+                            React.createElement('h4', { className: "font-semibold text-gray-700" }, "Suitable Crops"),
+                            React.createElement('p', { className: "text-gray-600" }, result.soil.suitableCrops)
+                        ),
+                         React.createElement('div', null,
+                            React.createElement('h4', { className: "font-semibold text-gray-700" }, "Management Tips"),
+                            React.createElement('p', { className: "text-gray-600" }, result.soil.managementTips)
+                        )
+                    )
+                ),
+                 !isLoading && !result && !error && (
+                    React.createElement('div', { className: "text-center text-gray-500 p-8 border border-gray-200 rounded-lg bg-gray-50" },
+                        React.createElement(SparklesIcon, { className: "w-10 h-10 mx-auto mb-3 text-gray-400" }),
+                        React.createElement('p', null, "Identification results will appear here.")
+                    )
+                 )
+            )
+          )
+        )
+      )
+    )
+  );
+};
+
+
+// === START of compiled components/JobBoard.js ===
+const initialJobs = [
+    { id: 1, title: 'Harvest Helper', location: 'Punjab, India', description: 'Need 5 experienced workers for wheat harvesting season. Accommodation provided.', contact: 'agri-jobs@example.com', originalLanguage: 'English' },
+    { id: 2, title: 'सिंचाई विशेषज्ञ', location: 'महाराष्ट्र, भारत', description: 'एक बड़े अंगूर के बाग के लिए ड्रिप सिंचाई प्रणालियों का प्रबंधन करने के लिए एक विशेषज्ञ की तलाश है।', contact: 'vineyard-careers@example.com', originalLanguage: 'Hindi' },
+    { id: 3, title: 'Farm Equipment Operator', location: 'Haryana, India', description: 'Experienced operator needed for tractors and combine harvesters. Seasonal position.', contact: '+91-9876543210', originalLanguage: 'English' }
+];
+
+const allLanguages = [
+    'English', 'Hindi', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Bengali', 'Marathi', 'Gujarati', 'Punjabi', 'Spanish', 'French', 'German', 'Mandarin'
+];
+
+const translations = {
+    'English': {
+        contactFor: 'Contact for',
+        applyInfo: 'To apply or inquire about this job, please use the contact information below.',
+        contactDetails: 'Contact Details:',
+        applyNow: 'Apply Now',
+        sendEmail: 'Send Email',
+        close: 'Close',
+        applicationForm: 'Application Form for',
+        yourName: 'Your Name',
+        yourEmail: 'Your Email',
+        message: 'Short Message (optional)',
+        submitApplication: 'Submit Application',
+        fieldRequired: 'This field is required.',
+        invalidEmail: 'Please enter a valid email address.',
+        applicationSubmitted: 'Application Submitted!',
+        thankYouMessage: 'Thank you for applying. The job poster will contact you if they are interested.',
+    },
+    'Hindi': {
+        contactFor: 'के लिए संपर्क करें',
+        applyInfo: 'इस नौकरी के लिए आवेदन करने या पूछताछ करने के लिए, कृपया नीचे दी गई संपर्क जानकारी का उपयोग करें।',
+        contactDetails: 'संपर्क विवरण:',
+        applyNow: 'अभी आवेदन करें',
+        sendEmail: 'ईमेल भेजें',
+        close: 'बंद करें',
+        applicationForm: 'के लिए आवेदन पत्र',
+        yourName: 'आपका नाम',
+        yourEmail: 'आपका ईमेल',
+        message: 'संक्षिप्त संदेश (वैकल्पिक)',
+        submitApplication: 'आवेदन जमा करें',
+        fieldRequired: 'यह फ़ील्ड आवश्यक है।',
+        invalidEmail: 'कृपया एक वैध ईमेल पता दर्ज करें।',
+        applicationSubmitted: 'आवेदन जमा किया गया!',
+        thankYouMessage: 'आवेदन करने के लिए धन्यवाद। यदि नौकरी पोस्टर रुचि रखता है तो वह आपसे संपर्क करेगा।',
+    },
+    'Spanish': {
+        contactFor: 'Contacto para',
+        applyInfo: 'Para postularse o consultar sobre este trabajo, utilice la información de contacto a continuación.',
+        contactDetails: 'Detalles de contacto:',
+        applyNow: 'Aplicar ahora',
+        sendEmail: 'Enviar correo electrónico',
+        close: 'Cerrar',
+        applicationForm: 'Formulario de solicitud para',
+        yourName: 'Tu nombre',
+        yourEmail: 'Tu correo electrónico',
+        message: 'Mensaje corto (opcional)',
+        submitApplication: 'Enviar solicitud',
+        fieldRequired: 'Este campo es obligatorio.',
+        invalidEmail: 'Por favor, introduce una dirección de correo electrónico válida.',
+        applicationSubmitted: '¡Solicitud enviada!',
+        thankYouMessage: 'Gracias por postularte. El anunciante del trabajo se pondrá en contacto contigo si está interesado.',
+    },
+    'Tamil': { contactFor: 'தொடர்புக்கு', applyInfo: 'இந்த வேலைக்கு விண்ணப்பிக்க அல்லது விசாரிக்க, கீழே உள்ள தொடர்புத் தகவலைப் பயன்படுத்தவும்.', contactDetails: 'தொடர்பு விவரங்கள்:', applyNow: 'இப்போதே விண்ணப்பிக்கவும்', sendEmail: 'மின்னஞ்சல் அனுப்பு', close: 'மூடு', applicationForm: 'விண்ணப்பப் படிவம்', yourName: 'உங்கள் பெயர்', yourEmail: 'உங்கள் மின்னஞ்சல்', message: 'குறுகிய செய்தி (விருப்பமானது)', submitApplication: 'விண்ணப்பத்தைச் சமர்ப்பிக்கவும்', fieldRequired: 'இந்த புலம் தேவை.', invalidEmail: 'சரியான மின்னஞ்சல் முகவரியை உள்ளிடவும்.', applicationSubmitted: 'விண்ணப்பம் சமர்ப்பிக்கப்பட்டது!', thankYouMessage: 'விண்ணப்பித்ததற்கு நன்றி. வேலை இடுகையாளர் ஆர்வமாக இருந்தால் உங்களைத் தொடர்புகொள்வார்.',},
+    'Telugu': { contactFor: 'సంప్రదించండి', applyInfo: 'ఈ ఉద్యోగానికి దరఖాస్తు చేయడానికి లేదా విచారించడానికి, దయచేసి దిగువ సంప్రదింపు సమాచారాన్ని ఉపయోగించండి.', contactDetails: 'సంప్రదింపు వివరాలు:', applyNow: 'ఇప్పుడే దరఖాస్తు చేసుకోండి', sendEmail: 'ఇమెయిల్ పంపండి', close: 'మూసివేయండి', applicationForm: 'దరఖాస్తు ఫారం', yourName: 'మీ పేరు', yourEmail: 'మీ ఇమెయిల్', message: 'చిన్న సందేశం (ఐచ్ఛికం)', submitApplication: 'దరఖాస్తును సమర్పించండి', fieldRequired: 'ఈ ఫీల్డ్ అవసరం.', invalidEmail: 'దయచేసి చెల్లుబాటు అయ్యే ఇమెయిల్ చిరునామాను నమోదు చేయండి.', applicationSubmitted: 'దరఖాస్తు సమర్పించబడింది!', thankYouMessage: 'దరఖాస్తు చేసినందుకు ధన్యవాదాలు. ఉద్యోగ పోస్టర్ ఆసక్తిగా ఉంటే మిమ్మల్ని సంప్రదిస్తారు.',},
+    'Bengali': { contactFor: 'যোগাযোগ করুন', applyInfo: 'এই চাকরিতে আবেদন করতে বা জিজ্ঞাসা করতে, অনুগ্রহ করে নীচের যোগাযোগের তথ্য ব্যবহার করুন।', contactDetails: 'যোগাযোগের বিবরণ:', applyNow: 'এখন আবেদন করুন', sendEmail: 'ইমেল পাঠান', close: 'বন্ধ করুন', applicationForm: 'আবেদনপত্র', yourName: 'আপনার নাম', yourEmail: 'আপনার ইমেল', message: 'সংক্ষিপ্ত বার্তা (ঐচ্ছিক)', submitApplication: 'আবেদন জমা দিন', fieldRequired: 'এই ক্ষেত্রটি আবশ্যক।', invalidEmail: 'অনুগ্রহ করে একটি বৈধ ইমেল ঠিকানা লিখুন।', applicationSubmitted: 'আবেদন জমা দেওয়া হয়েছে!', thankYouMessage: 'আবেদন করার জন্য ধন্যবাদ। চাকরির পোস্টার আগ্রহী হলে আপনার সাথে যোগাযোগ করবে।',},
+    'Marathi': { contactFor: 'संपर्क साधा', applyInfo: 'या नोकरीसाठी अर्ज करण्यासाठी किंवा चौकशी करण्यासाठी, कृपया खालील संपर्क माहिती वापरा.', contactDetails: 'संपर्क तपशील:', applyNow: 'आता अर्ज करा', sendEmail: 'ईमेल पाठवा', close: 'बंद करा', applicationForm: 'अर्ज', yourName: 'तुमचे नाव', yourEmail: 'तुमचा ईमेल', message: 'संक्षिप्त संदेश (पर्यायी)', submitApplication: 'अर्ज सादर करा', fieldRequired: 'हे फील्ड आवश्यक आहे.', invalidEmail: 'कृपया वैध ईमेल पत्ता प्रविष्ट करा.', applicationSubmitted: 'अर्ज सादर केला!', thankYouMessage: 'अर्ज केल्याबद्दल धन्यवाद. नोकरी पोस्ट करणारा स्वारस्य असल्यास तुमच्याशी संपर्क साधेल.',},
+    'Malayalam': { contactFor: 'ബന്ധപ്പെടുക', applyInfo: 'ഈ ജോലിക്ക് അപേക്ഷിക്കാനോ അന്വേഷിക്കാനോ, ദയവായി താഴെയുള്ള കോൺടാക്റ്റ് വിവരങ്ങൾ ഉപയോഗിക്കുക.', contactDetails: 'ബന്ധപ്പെടാനുള്ള വിവരങ്ങൾ:', applyNow: 'ഇപ്പോൾ അപേക്ഷിക്കുക', sendEmail: 'ഇമെയിൽ അയയ്ക്കുക', close: 'അടയ്ക്കുക', applicationForm: 'അപേക്ഷാ ഫോറം', yourName: 'നിങ്ങളുടെ പേര്', yourEmail: 'നിങ്ങളുടെ ഇമെയിൽ', message: 'ചെറിയ സന്ദേശം (ഓപ്ഷണൽ)', submitApplication: 'അപേക്ഷ സമർപ്പിക്കുക', fieldRequired: 'ഈ ഫീൽഡ് ആവശ്യമാണ്.', invalidEmail: 'ദയവായി ഒരു സാധുവായ ഇമെയിൽ വിലാസം നൽകുക.', applicationSubmitted: 'അപേക്ഷ സമർപ്പിച്ചു!', thankYouMessage: 'അപേക്ഷിച്ചതിന് നന്ദി. താല്പര്യമുണ്ടെങ്കിൽ തൊഴിൽദാതാവ് നിങ്ങളുമായി ബന്ധപ്പെടുന്നതാണ്.',},
+    'Kannada': { contactFor: 'ಗಾಗಿ ಸಂಪರ್ಕಿಸಿ', applyInfo: 'ಈ ಉದ್ಯೋಗಕ್ಕಾಗಿ ಅರ್ಜಿ ಸಲ್ಲಿಸಲು ಅಥವಾ ವಿಚಾರಿಸಲು, ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಸಂಪರ್ಕ ಮಾಹಿತಿಯನ್ನು ಬಳಸಿ.', contactDetails: 'ಸಂಪರ್ಕ ವಿವರಗಳು:', applyNow: 'ಈಗಲೇ ಅನ್ವಯಿಸಿ', sendEmail: 'ಇಮೇಲ್ ಕಳುಹಿಸಿ', close: 'ಮುಚ್ಚಿ', applicationForm: 'ಅರ್ಜಿ ನಮೂನೆ', yourName: 'ನಿಮ್ಮ ಹೆಸರು', yourEmail: 'ನಿಮ್ಮ ಇಮೇಲ್', message: 'ಸಣ್ಣ ಸಂದೇಶ (ಐಚ್ಛಿಕ)', submitApplication: 'ಅರ್ಜಿಯನ್ನು ಸಲ್ಲಿಸಿ', fieldRequired: 'ಈ ಕ್ಷೇತ್ರ ಅಗತ್ಯವಿದೆ.', invalidEmail: 'ದಯವಿಟ್ಟು ಮಾನ್ಯವಾದ ಇಮೇಲ್ ವಿಳಾಸವನ್ನು ನಮೂದಿಸಿ.', applicationSubmitted: 'ಅರ್ಜಿಯನ್ನು ಸಲ್ಲಿಸಲಾಗಿದೆ!', thankYouMessage: 'ಅರ್ಜಿ ಸಲ್ಲಿಸಿದ್ದಕ್ಕಾಗಿ ಧನ್ಯವಾದಗಳು. ಉದ್ಯೋಗ ಪೋಸ್ಟರ್ ಆಸಕ್ತಿ ಹೊಂದಿದ್ದರೆ ನಿಮ್ಮನ್ನು ಸಂಪರ್ಕಿಸುತ್ತಾರೆ.',},
+    'Gujarati': { contactFor: 'માટે સંપર્ક કરો', applyInfo: 'આ નોકરી માટે અરજી કરવા અથવા પૂછપરછ કરવા માટે, કૃપા કરીને નીચેની સંપર્ક માહિતીનો ઉપયોગ કરો.', contactDetails: 'સંપર્ક વિગતો:', applyNow: 'હમણાં અરજી કરો', sendEmail: 'ઈમેલ મોકલો', close: 'બંધ કરો', applicationForm: 'અરજીપત્ર', yourName: 'તમારું નામ', yourEmail: 'તમારું ઇમેઇલ', message: 'ટૂંકો સંદેશ (વૈકલ્પિક)', submitApplication: 'અરજી સબમિટ કરો', fieldRequired: 'આ ક્ષેત્ર જરૂરી છે.', invalidEmail: 'કૃપા કરીને માન્ય ઇમેઇલ સરનામું દાખલ કરો.', applicationSubmitted: 'અરજી સબમિટ કરવામાં આવી!', thankYouMessage: 'અરજી કરવા બદલ આભાર. જોબ પોસ્ટરને રસ હશે તો તમારો સંપર્ક કરશે.',},
+    'Punjabi': { contactFor: 'ਲਈ ਸੰਪਰਕ ਕਰੋ', applyInfo: 'ਇਸ ਨੌਕਰੀ ਲਈ ਅਰਜ਼ੀ ਦੇਣ ਜਾਂ ਪੁੱਛਗਿੱਛ ਕਰਨ ਲਈ, ਕਿਰਪਾ ਕਰਕੇ ਹੇਠਾਂ ਦਿੱਤੀ ਸੰਪਰਕ ਜਾਣਕਾਰੀ ਦੀ ਵਰਤੋਂ ਕਰੋ।', contactDetails: 'ਸੰਪਰਕ ਵੇਰਵੇ:', applyNow: 'ਹੁਣੇ ਅਰਜ਼ੀ ਦਿਓ', sendEmail: 'ਈਮੇਲ ਭੇਜੋ', close: 'ਬੰਦ ਕਰੋ', applicationForm: 'ਬਿਨੈ-ਪੱਤਰ', yourName: 'ਤੁਹਾਡਾ ਨਾਮ', yourEmail: 'ਤੁਹਾਡੀ ਈਮੇਲ', message: 'ਛੋਟਾ ਸੁਨੇਹਾ (ਵਿਕਲਪਿਕ)', submitApplication: 'ਅਰਜ਼ੀ ਜਮ੍ਹਾਂ ਕਰੋ', fieldRequired: 'ਇਹ ਖੇਤਰ ਲੋੜੀਂਦਾ ਹੈ।', invalidEmail: 'ਕਿਰਪਾ ਕਰਕੇ ਇੱਕ ਵੈਧ ਈਮੇਲ ਪਤਾ ਦਾਖਲ ਕਰੋ।', applicationSubmitted: 'ਅਰਜ਼ੀ ਜਮ੍ਹਾਂ ਹੋ ਗਈ!', thankYouMessage: 'ਅਰਜ਼ੀ ਦੇਣ ਲਈ ਤੁਹਾਡਾ ਧੰਨਵਾਦ। ਜੇਕਰ ਨੌਕਰੀ ਪੋਸਟਰ ਦਿਲਚਸਪੀ ਰੱਖਦਾ ਹੈ ਤਾਂ ਉਹ ਤੁਹਾਡੇ ਨਾਲ ਸੰਪਰਕ ਕਰੇਗਾ।',}
+};
+
+const ContactApplyModal = ({ job, onClose, language }) => {
+    const [view, setView] = useState('contact');
+    const [appName, setAppName] = useState('');
+    const [appEmail, setAppEmail] = useState('');
+    const [appMessage, setAppMessage] = useState('');
+    const [formError, setFormError] = useState('');
+
+    if (!job) return null;
+
+    const t = translations[language] || translations['English'];
+    const isEmail = job.contact.includes('@');
+
+    const handleApplyClick = () => setView('form');
+    
+    const handleFormSubmit = (e) => {
+        e.preventDefault();
+        if (!appName.trim()) {
+            setFormError(`${t.yourName} ${t.fieldRequired}`);
+            return;
+        }
+        if (!appEmail.trim()) {
+            setFormError(`${t.yourEmail} ${t.fieldRequired}`);
+            return;
+        }
+        if (!/^\S+@\S+\.\S+$/.test(appEmail)) {
+            setFormError(t.invalidEmail);
+            return;
+        }
+        setFormError('');
+        console.log({ jobId: job.id, applicantName: appName, applicantEmail: appEmail, message: appMessage });
+        setView('submitted');
+    };
+
+    const handleClose = () => {
+        onClose();
+        setTimeout(() => {
+            setView('contact');
+            setAppName('');
+            setAppEmail('');
+            setAppMessage('');
+            setFormError('');
+        }, 300);
+    };
+
+    return (
+        React.createElement('div', { className: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" },
+            React.createElement('div', { className: "bg-white rounded-lg shadow-xl max-w-lg w-full transform transition-all" },
+                React.createElement('div', { className: "p-4 border-b flex justify-between items-center" },
+                    React.createElement('h3', { className: "text-lg font-semibold text-gray-800" },
+                      view === 'contact' && `${t.contactFor}: ${job.title}`,
+                      view === 'form' && `${t.applicationForm}: ${job.title}`,
+                      view === 'submitted' && t.applicationSubmitted
+                    ),
+                    React.createElement('button', { onClick: handleClose, className: "text-gray-400 hover:text-gray-600" },
+                        React.createElement(XCircleIcon, { className: "w-6 h-6" })
+                    )
+                ),
+                view === 'contact' && React.createElement('div', { className: "p-6" },
+                    React.createElement('p', { className: "text-gray-600 mb-4" }, t.applyInfo),
+                    React.createElement('div', { className: "bg-gray-100 p-4 rounded-md mb-4" },
+                        React.createElement('p', { className: "text-sm text-gray-700" }, t.contactDetails),
+                        React.createElement('p', { className: "text-lg font-semibold text-green-700 break-words" }, job.contact)
+                    ),
+                    React.createElement('div', { className: "flex flex-col sm:flex-row gap-2" },
+                        isEmail && React.createElement('a', { 
+                            href: `mailto:${job.contact}?subject=Job Inquiry: ${job.title}`,
+                            className: "flex-1 text-center bg-blue-500 text-white font-bold py-2 px-4 rounded-lg hover:bg-blue-600 transition-colors"
+                        }, t.sendEmail),
+                        React.createElement('button', { 
+                            onClick: handleApplyClick,
+                            className: "flex-1 text-center bg-green-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-green-700 transition-colors"
+                        }, t.applyNow)
+                    )
+                ),
+                view === 'form' && React.createElement('form', { onSubmit: handleFormSubmit, className: "p-6 space-y-4" },
+                    React.createElement('div', null,
+                        React.createElement('label', { className: "block text-sm font-medium text-gray-700" }, t.yourName),
+                        React.createElement('input', { type: "text", value: appName, onChange: e => setAppName(e.target.value), className: "mt-1 w-full p-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-green-500", required: true })
+                    ),
+                    React.createElement('div', null,
+                        React.createElement('label', { className: "block text-sm font-medium text-gray-700" }, t.yourEmail),
+                        React.createElement('input', { type: "email", value: appEmail, onChange: e => setAppEmail(e.target.value), className: "mt-1 w-full p-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-green-500", required: true })
+                    ),
+                    React.createElement('div', null,
+                        React.createElement('label', { className: "block text-sm font-medium text-gray-700" }, t.message),
+                        React.createElement('textarea', { value: appMessage, onChange: e => setAppMessage(e.target.value), rows: 3, className: "mt-1 w-full p-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-green-500" })
+                    ),
+                    formError && React.createElement('p', { className: "text-red-500 text-sm" }, formError),
+                    React.createElement('button', { type: "submit", className: "w-full bg-green-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-green-700 transition-colors" }, t.submitApplication)
+                ),
+                view === 'submitted' && React.createElement('div', { className: "p-6 text-center" },
+                    React.createElement('svg', { className: "w-16 h-16 mx-auto text-green-500", fill: "none", stroke: "currentColor", viewBox: "0 0 24 24", xmlns: "http://www.w3.org/2000/svg" }, React.createElement('path', { strokeLinecap: "round", strokeLinejoin: "round", strokeWidth: "2", d: "M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" })),
+                    React.createElement('h4', { className: "text-2xl font-bold text-gray-800 mt-4" }, t.applicationSubmitted),
+                    React.createElement('p', { className: "text-gray-600 mt-2" }, t.thankYouMessage),
+                    React.createElement('button', { onClick: handleClose, className: "mt-6 bg-gray-200 text-gray-700 font-bold py-2 px-6 rounded-lg hover:bg-gray-300 transition-colors" }, t.close)
+                )
+            )
+        )
+    );
+};
+
+const JobBoard = ({ language }) => {
+    const [jobs, setJobs] = useState(initialJobs);
+    const [view, setView] = useState('list');
+    const [selectedJob, setSelectedJob] = useState(null);
+    const [title, setTitle] = useState('');
+    const [location, setLocation] = useState('');
+    const [description, setDescription] = useState('');
+    const [contact, setContact] = useState('');
+    const [originalLanguage, setOriginalLanguage] = useState('English');
+    const [error, setError] = useState('');
+    const [translationsCache, setTranslationsCache] = useState({});
+    const [isTranslating, setIsTranslating] = useState(false);
+    const [searchTitle, setSearchTitle] = useState('');
+    const [searchLocation, setSearchLocation] = useState('');
+    const [appliedFilters, setAppliedFilters] = useState({ title: '', location: '' });
+
+    const getJobDisplayData = (job) => {
+        if (job.originalLanguage === language) return job;
+        return translationsCache[job.id] || job;
+    }
+
+    useEffect(() => {
+        const translateAllJobs = async () => {
+            if (language === 'English' && jobs.every(j => j.originalLanguage === 'English')) {
+                 setTranslationsCache({});
+                 return;
+            }
+
+            setIsTranslating(true);
+            const jobsToTranslate = jobs.filter(job => job.originalLanguage !== language);
+            
+            try {
+                const translationPromises = jobsToTranslate.map(job => translateJob(job, language));
+                const results = await Promise.all(translationPromises);
+
+                const newCache = {};
+                jobsToTranslate.forEach((job, index) => {
+                    newCache[job.id] = results[index];
+                });
+                setTranslationsCache(prev => ({ ...prev, ...newCache }));
+            } catch (e) {
+                console.error("Translation failed for one or more jobs:", e);
+            } finally {
+                setIsTranslating(false);
+            }
+        };
+
+        translateAllJobs();
+    }, [language, jobs]);
+
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        if(!title || !location || !description || !contact) {
+            setError('All fields are required.');
+            return;
+        }
+        const newJob = { id: Date.now(), title, location, description, contact, originalLanguage };
+        setJobs(prev => [newJob, ...prev]);
+        setTitle('');
+        setLocation('');
+        setDescription('');
+        setContact('');
+        setError('');
+        setView('list');
+    };
+
+    const handleSearch = () => setAppliedFilters({ title: searchTitle, location: searchLocation });
+    const handleClearSearch = () => {
+        setSearchTitle('');
+        setSearchLocation('');
+        setAppliedFilters({ title: '', location: '' });
+    };
+
+    const jobsToDisplay = useMemo(() => {
+        return jobs.filter(job => {
+            const displayData = getJobDisplayData(job);
+            const titleMatch = appliedFilters.title ? displayData.title.toLowerCase().includes(appliedFilters.title.toLowerCase()) : true;
+            const locationMatch = appliedFilters.location ? displayData.location.toLowerCase().includes(appliedFilters.location.toLowerCase()) : true;
+            return titleMatch && locationMatch;
+        });
+    }, [jobs, appliedFilters, language, translationsCache]);
+
+    return (
+        React.createElement(React.Fragment, null,
+            React.createElement(ContactApplyModal, { job: selectedJob, onClose: () => setSelectedJob(null), language: language }),
+            React.createElement('section', { 
+                className: "py-20 bg-cover bg-center relative",
+                style: { backgroundImage: "url('https://images.unsplash.com/photo-1560493676-04071c5f467b?q=80&w=1974&auto=format&fit=crop')" }
+            },
+                React.createElement('div', { className: "absolute inset-0 bg-black/60" }),
+                React.createElement('div', { className: "container mx-auto px-6 relative z-10" },
+                    React.createElement('div', { className: "text-center mb-12" },
+                        React.createElement('h2', { className: "text-4xl font-extrabold text-white drop-shadow-lg" }, "Farmer Job Board"),
+                        React.createElement('p', { className: "text-white/90 mt-2 text-lg" }, "Find and post agricultural job opportunities in your area.")
+                    ),
+                    React.createElement('div', { className: "max-w-4xl mx-auto" },
+                        React.createElement('div', { className: "flex justify-end items-center mb-6" },
+                            React.createElement('button', { 
+                                onClick: () => setView(view === 'list' ? 'form' : 'list'),
+                                className: "bg-green-600 text-white font-bold py-3 px-6 rounded-full hover:bg-green-700 transition-transform transform hover:scale-105 shadow-lg flex items-center gap-2"
+                            },
+                                React.createElement(PlusCircleIcon, { className: "w-5 h-5" }),
+                                view === 'list' ? 'Post a Job' : 'View Jobs'
+                            )
+                        ),
+                        view === 'list' && React.createElement('div', { className: "bg-white/10 backdrop-blur-sm p-4 rounded-lg mb-6 flex flex-col sm:flex-row gap-4 items-center" },
+                            React.createElement('input', { type: "text", placeholder: "Filter by title...", value: searchTitle, onChange: e => setSearchTitle(e.target.value), className: "w-full sm:w-auto flex-grow p-2 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-md focus:ring-2 focus:ring-green-500" }),
+                            React.createElement('input', { type: "text", placeholder: "Filter by location...", value: searchLocation, onChange: e => setSearchLocation(e.target.value), className: "w-full sm:w-auto flex-grow p-2 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-md focus:ring-2 focus:ring-green-500" }),
+                            React.createElement('button', { onClick: handleSearch, className: "w-full sm:w-auto bg-blue-600 text-white font-bold py-2 px-5 rounded-lg hover:bg-blue-700 transition-colors" }, "Search"),
+                            React.createElement('button', { onClick: handleClearSearch, className: "w-full sm:w-auto bg-gray-500 text-white font-bold py-2 px-5 rounded-lg hover:bg-gray-600 transition-colors" }, "Clear")
+                        ),
+                        view === 'list' ? React.createElement('div', { className: "space-y-6" },
+                            isTranslating && React.createElement('div', { className: "text-center text-white p-4 bg-black/30 rounded-lg" }, "Translating listings..."),
+                            jobsToDisplay.length > 0 ? jobsToDisplay.map(job => {
+                                const displayJob = getJobDisplayData(job);
+                                return (
+                                    React.createElement('div', { key: job.id, className: "bg-white/90 backdrop-blur-sm border-l-4 border-green-500 p-6 rounded-lg shadow-md transition-shadow hover:shadow-xl" },
+                                        React.createElement('h3', { className: "text-2xl font-bold text-green-800" }, displayJob.title),
+                                        React.createElement('div', { className: "flex items-center text-gray-600 font-medium my-2" },
+                                            React.createElement(LocationMarkerIcon, { className: "w-5 h-5 mr-2 text-gray-500" }),
+                                            React.createElement('span', null, displayJob.location)
+                                        ),
+                                        React.createElement('p', { className: "text-gray-700 mt-3 text-base" }, displayJob.description),
+                                        React.createElement('div', { className: "mt-4 pt-4 border-t border-gray-200" },
+                                            React.createElement('button', { onClick: () => setSelectedJob(job), className: "bg-gradient-to-r from-blue-500 to-blue-600 text-white font-bold py-2 px-5 rounded-full hover:from-blue-600 hover:to-blue-700 transition-all text-sm shadow-md" }, "Contact / Apply")
+                                        )
+                                    )
+                                );
+                            }) : React.createElement('div', { className: "text-center text-gray-200 p-8 border-2 border-dashed border-gray-400 rounded-lg bg-black/20" },
+                                React.createElement(BriefcaseIcon, { className: "w-12 h-12 mx-auto mb-3 text-gray-300" }),
+                                React.createElement('p', { className: "text-xl" },
+                                    appliedFilters.title || appliedFilters.location ? 'No jobs match your current filters.' : 'No job listings available right now. Be the first to post!'
+                                )
+                            )
+                        ) : React.createElement('div', { className: "bg-white p-8 rounded-lg shadow-xl" },
+                            React.createElement('h3', { className: "text-2xl font-bold text-gray-800 mb-6 text-center" }, "Post a New Job"),
+                            React.createElement('form', { onSubmit: handleSubmit, className: "space-y-5" },
+                                React.createElement('div', null,
+                                    React.createElement('label', { className: "block text-sm font-medium text-gray-700 mb-1" }, "Language of Post"),
+                                    React.createElement('p', { className: "text-xs text-gray-600 mb-2" }, "Select the language you are writing the job details in. This helps us translate it accurately for others."),
+                                    React.createElement('select', { value: originalLanguage, onChange: e => setOriginalLanguage(e.target.value), className: "w-full p-3 bg-white text-gray-900 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500" },
+                                        allLanguages.map(lang => React.createElement('option', { key: lang, value: lang }, lang))
+                                    )
+                                ),
+                                React.createElement('input', { type: "text", value: title, onChange: e => setTitle(e.target.value), placeholder: "Job Title (e.g., Tractor Operator)", className: "w-full p-3 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500" }),
+                                React.createElement('input', { type: "text", value: location, onChange: e => setLocation(e.target.value), placeholder: "Location (e.g., Nashik, Maharashtra)", className: "w-full p-3 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500" }),
+                                React.createElement('textarea', { value: description, onChange: e => setDescription(e.target.value), placeholder: "Job Description", rows: 4, className: "w-full p-3 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500" }),
+                                React.createElement('input', { type: "text", value: contact, onChange: e => setContact(e.target.value), placeholder: "Contact Email or Phone", className: "w-full p-3 bg-white text-gray-900 placeholder-gray-500 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500" }),
+                                error && React.createElement('p', { className: "text-red-500" }, error),
+                                React.createElement('button', { type: "submit", className: "w-full bg-gradient-to-r from-green-500 to-green-600 text-white font-bold py-3 px-6 rounded-lg hover:from-green-600 hover:to-green-700 transition-all text-lg shadow-md" }, "Submit Job Posting")
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+};
+
+// === START of compiled components/Footer.js ===
+const Footer = () => {
+  return (
+    React.createElement('footer', { className: "bg-gray-800 text-white" },
+      React.createElement('div', { className: "container mx-auto px-6 py-8 text-center" },
+        React.createElement('p', { className: "text-gray-400" }, `© ${new Date().getFullYear()} AgriSmart Assistant. All rights reserved.`)
+      )
+    )
+  );
+};
+
+
+// === START of compiled App.js ===
+const App = () => {
+  const [language, setLanguage] = useState('English');
+  const weatherRef = useRef(null);
+  const chatbotRef = useRef(null);
+  const plantIdentifierRef = useRef(null);
+  const jobBoardRef = useRef(null);
+
+  const refs = {
+    weather: weatherRef,
+    chatbot: chatbotRef,
+    plantIdentifier: plantIdentifierRef,
+    jobBoard: jobBoardRef,
+  };
+  
+  const scrollToRef = (ref) => {
+    ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  return (
+    React.createElement('div', { className: "min-h-screen bg-white" },
+      React.createElement(Header, { 
+        refs: refs, 
+        scrollToRef: scrollToRef, 
+        language: language,
+        setLanguage: setLanguage
+      }),
+      React.createElement('main', null,
+        React.createElement(Hero, { scrollToRef: () => scrollToRef(weatherRef) }),
+        React.createElement('div', { ref: weatherRef, className: "pt-20 -mt-20" },
+          React.createElement(Weather, { language: language })
+        ),
+        React.createElement('div', { ref: chatbotRef, className: "pt-20 -mt-20" },
+          React.createElement(Chatbot, { language: language })
+        ),
+        React.createElement('div', { ref: plantIdentifierRef, className: "pt-20 -mt-20" },
+          React.createElement(PlantIdentifier, { language: language })
+        ),
+        React.createElement('div', { ref: jobBoardRef, className: "pt-20 -mt-20" },
+          React.createElement(JobBoard, { language: language })
+        )
+      ),
+      React.createElement(Footer, null)
+    )
+  );
+};
+
+// === START of compiled index.js ===
+const rootElement = document.getElementById('root');
+if (!rootElement) {
+  throw new Error("Could not find root element to mount to");
+}
+
+const root = ReactDOM.createRoot(rootElement);
+root.render(
+  React.createElement(React.StrictMode, null,
+    React.createElement(App, null)
+  )
+);
+    </script>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>
